@@ -3,7 +3,7 @@
 
 #include <stddef.h>
 
-// Types of JSON values
+// JSON types
 typedef enum {
     JSON_NULL,
     JSON_BOOL,
@@ -17,25 +17,21 @@ typedef struct JsonValue JsonValue;
 typedef struct JsonArray JsonArray;
 typedef struct JsonObject JsonObject;
 
-// Array representation
 struct JsonArray {
     size_t length;
     JsonValue **items;
 };
 
-// Object entry
 typedef struct JsonObjectEntry {
     char *key;
     JsonValue *value;
     struct JsonObjectEntry *next;
 } JsonObjectEntry;
 
-// Object representation
 struct JsonObject {
     JsonObjectEntry *head;
 };
 
-// JSON value
 struct JsonValue {
     JsonType type;
     union {
@@ -47,16 +43,17 @@ struct JsonValue {
     } as;
 };
 
-// Core API
-JsonValue* json_parse(const char *input);
-char* json_stringify(const JsonValue *value);
-char* json_pretty_print(const JsonValue *value);
-void json_free(JsonValue *value);
+// Parse / stringify / pretty-print / free
+JsonValue* json_parse(const char *input);                  // returns root or NULL on parse error
+char* json_stringify(const JsonValue *v);                  // compact JSON (heap string)
+char* json_pretty_print(const JsonValue *v);               // pretty JSON (heap string)
+void json_free(JsonValue *v);
 
-// Dict-like API
-JsonValue* json_object_get(const JsonObject *obj, const char *key, JsonValue *default_value);
-JsonValue* json_object_keys(const JsonObject *obj);   // returns array JsonValue
-JsonValue* json_object_values(const JsonObject *obj); // returns array JsonValue
-JsonValue* json_object_items(const JsonObject *obj);  // returns array of [key,value] arrays
+// Dict-like APIs (return JsonValue* of type JSON_ARRAY for keys/values/items)
+JsonValue* json_object_keys(const JsonObject *obj);        // ["k1","k2"...]
+JsonValue* json_object_values(const JsonObject *obj);      // [v1,v2,...] (shallow references)
+JsonValue* json_object_items(const JsonObject *obj);       // [[k1,v1],[k2,v2],...]
+JsonValue* json_object_get(const JsonObject *obj, const char *key, JsonValue *default_value); // shallow
+JsonValue* json_object_get_deep(const JsonObject *obj, const char *key); // recursive search for first matching key
 
 #endif
