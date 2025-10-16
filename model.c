@@ -1,371 +1,322 @@
 #include "model.h"
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdio.h>
 #include <ctype.h>
 
-// ----------------- Utilities -----------------
+/* ---------- helpers ---------- */
 static JsonValue* new_value(JsonType t) {
     JsonValue *v = malloc(sizeof(JsonValue));
     v->type = t;
     return v;
 }
-
-static const char* skip_ws(const char *s) {
-    while (*s && isspace((unsigned char)*s)) s++;
-    return s;
+static JsonValue* new_string_val(char *s) {
+    JsonValue *v = new_value(JSON_STRING);
+    v->as.string = s;
+    return v;
+}
+static JsonValue* new_number_val(double n) {
+    JsonValue *v = new_value(JSON_NUMBER);
+    v->as.number = n;
+    return v;
+}
+static JsonValue* new_bool_val(int b) {
+    JsonValue *v = new_value(JSON_BOOL);
+    v->as.boolean = b;
+    return v;
+}
+static JsonValue* new_null_val(void) {
+    return new_value(JSON_NULL);
+}
+static JsonValue* new_array_val(void) {
+    JsonValue *v = new_value(JSON_ARRAY);
+    v->as.array = malloc(sizeof(JsonArray));
+    v->as.array->length = 0;
+    v->as.array->items = NULL;
+    return v;
+}
+static JsonValue* new_object_val(void) {
+    JsonValue *v = new_value(JSON_OBJECT);
+    v->as.object = malloc(sizeof(JsonObject));
+    v->as.object->head = NULL;
+    return v;
 }
 
-// ----------------- Parser (recursive) -----------------
-// All parser functions accept const char* and return the new position (or NULL on error).
-// They allocate JsonValue and assign to *out.
+/* ---------- Token stream wrapper (peek support with ownership) ---------- */
+typedef struct {
+    Tokenizer tk;
+    Token  peeked;
+    int    has_peek;
+} TokenStream;
 
-static const char* parse_value(const char *s, JsonValue **out); // forward
-
-static const char* parse_string(const char *s, char **out_str) {
-    if (*s != '"') return NULL;
-    s++; // skip "
-    const char *start = s;
-    // Note: this basic parser does not fully implement escape sequences.
-    while (*s && *s != '"') {
-        if (*s == '\\' && s[1]) s += 2; // skip a simple escape (\" \\ \/ \b \f \n \r \t and unicode not handled)
-        else s++;
-    }
-    if (*s != '"') return NULL;
-    size_t len = s - start;
-    *out_str = malloc(len + 1);
-    // copy while interpreting simple escapes
-    const char *r = start;
-    char *w = *out_str;
-    while (r < s) {
-        if (*r == '\\' && (r + 1) < s) {
-            char esc = *(r + 1);
-            switch (esc) {
-                case '"': *w++ = '"'; break;
-                case '\\': *w++ = '\\'; break;
-                case '/': *w++ = '/'; break;
-                case 'b': *w++ = '\b'; break;
-                case 'f': *w++ = '\f'; break;
-                case 'n': *w++ = '\n'; break;
-                case 'r': *w++ = '\r'; break;
-                case 't': *w++ = '\t'; break;
-                default: *w++ = esc; break;
-            }
-            r += 2;
-        } else {
-            *w++ = *r++;
-        }
-    }
-    *w = '\0';
-    return s + 1;
+static void ts_init(TokenStream *ts, const char *input) {
+    tokenizer_init(&ts->tk, input);
+    ts->has_peek = 0;
+    ts->peeked.type = T_EOF;
+    ts->peeked.lexeme = NULL;
 }
 
-static const char* parse_number(const char *s, double *out_num) {
-    char *end;
-    double val = strtod(s, &end);
-    if (end == s) return NULL;
-    *out_num = val;
-    return end;
+static Token ts_next(TokenStream *ts) {
+    if (ts->has_peek) {
+        Token t = ts->peeked;
+        ts->has_peek = 0;
+        ts->peeked.lexeme = NULL; // ownership moved
+        return t;
+    }
+    return tokenizer_next(&ts->tk);
+}
+static Token ts_peek(TokenStream *ts) {
+    if (!ts->has_peek) {
+        ts->peeked = tokenizer_next(&ts->tk);
+        ts->has_peek = 1;
+    }
+    return ts->peeked;
+}
+static void ts_discard_peek(TokenStream *ts) {
+    if (ts->has_peek) {
+        token_free(ts->peeked);
+        ts->has_peek = 0;
+    }
 }
 
-static const char* parse_array(const char *s, JsonValue **out) {
-    if (*s != '[') return NULL;
-    s = skip_ws(s + 1);
+/* ---------- Forward declarations for recursive parser ---------- */
+static JsonValue* parse_value_ts(TokenStream *ts);
+static JsonValue* parse_object_ts(TokenStream *ts);
+static JsonValue* parse_array_ts(TokenStream *ts);
 
-    JsonArray *arr = malloc(sizeof(JsonArray));
-    arr->length = 0;
-    arr->items = NULL;
+/* ---------- Parser (recursive descent consuming tokens) ---------- */
+static JsonValue* parse_array_ts(TokenStream *ts) {
+    Token open = ts_next(ts);
+    if (open.type != T_LBRACKET) { token_free(open); return NULL; }
 
-    if (*s == ']') {
-        *out = new_value(JSON_ARRAY);
-        (*out)->as.array = arr;
-        return s + 1;
-    }
+    JsonValue *arrv = new_array_val();
+
+    Token p = ts_peek(ts);
+    if (p.type == T_RBRACKET) { ts_next(ts); token_free(p); return arrv; }
 
     while (1) {
-        JsonValue *elem = NULL;
-        s = parse_value(s, &elem);
-        if (!s || !elem) {
-            // cleanup
-            for (size_t i = 0; i < arr->length; ++i) free(arr->items[i]);
-            free(arr->items);
-            free(arr);
-            return NULL;
-        }
-        arr->items = realloc(arr->items, (arr->length + 1) * sizeof(JsonValue*));
-        arr->items[arr->length++] = elem;
+        JsonValue *elem = parse_value_ts(ts);
+        if (!elem) { json_free(arrv); return NULL; }
+        arrv->as.array->items = realloc(arrv->as.array->items, (arrv->as.array->length + 1) * sizeof(JsonValue*));
+        arrv->as.array->items[arrv->as.array->length++] = elem;
 
-        s = skip_ws(s);
-        if (*s == ',') { s = skip_ws(s + 1); continue; }
-        if (*s == ']') { s = s + 1; break; }
-        // invalid char
-        // cleanup
-        for (size_t i = 0; i < arr->length; ++i) free(arr->items[i]);
-        free(arr->items);
-        free(arr);
+        Token next = ts_peek(ts);
+        if (next.type == T_COMMA) { ts_next(ts); token_free(next); continue; }
+        if (next.type == T_RBRACKET) { ts_next(ts); token_free(next); break; }
+        token_free(next);
+        json_free(arrv);
         return NULL;
     }
-
-    *out = new_value(JSON_ARRAY);
-    (*out)->as.array = arr;
-    return s;
+    return arrv;
 }
 
-static const char* parse_object(const char *s, JsonValue **out) {
-    if (*s != '{') return NULL;
-    s = skip_ws(s + 1);
+static JsonValue* parse_object_ts(TokenStream *ts) {
+    Token open = ts_next(ts);
+    if (open.type != T_LBRACE) { token_free(open); return NULL; }
 
-    JsonObject *obj = malloc(sizeof(JsonObject));
-    obj->head = NULL;
-    JsonObjectEntry **tail = &obj->head;
+    JsonValue *objv = new_object_val();
 
-    if (*s == '}') {
-        *out = new_value(JSON_OBJECT);
-        (*out)->as.object = obj;
-        return s + 1;
-    }
+    Token p = ts_peek(ts);
+    if (p.type == T_RBRACE) { ts_next(ts); token_free(p); return objv; }
 
     while (1) {
-        char *key = NULL;
-        s = parse_string(s, &key);
-        if (!s || !key) goto obj_error;
+        Token keyTok = ts_next(ts);
+        if (keyTok.type != T_STRING) {
+            token_free(keyTok);
+            json_free(objv);
+            return NULL;
+        }
+        char *key = keyTok.lexeme; // take ownership
+        keyTok.lexeme = NULL; token_free(keyTok);
 
-        s = skip_ws(s);
-        if (*s != ':') { free(key); goto obj_error; }
-        s = skip_ws(s + 1);
+        Token colon = ts_next(ts);
+        if (colon.type != T_COLON) { token_free(colon); free(key); json_free(objv); return NULL; }
+        token_free(colon);
 
-        JsonValue *val = NULL;
-        s = parse_value(s, &val);
-        if (!s || !val) { free(key); goto obj_error; }
+        JsonValue *val = parse_value_ts(ts);
+        if (!val) { free(key); json_free(objv); return NULL; }
 
         JsonObjectEntry *entry = malloc(sizeof(JsonObjectEntry));
         entry->key = key;
         entry->value = val;
-        entry->next = NULL;
-        *tail = entry;
-        tail = &entry->next;
+        entry->next = objv->as.object->head;
+        objv->as.object->head = entry;
 
-        s = skip_ws(s);
-        if (*s == ',') { s = skip_ws(s + 1); continue; }
-        if (*s == '}') { s = s + 1; break; }
-        // error
-        goto obj_error;
+        Token next = ts_peek(ts);
+        if (next.type == T_COMMA) { ts_next(ts); token_free(next); continue; }
+        if (next.type == T_RBRACE) { ts_next(ts); token_free(next); break; }
+        token_free(next);
+        json_free(objv);
+        return NULL;
     }
 
-    *out = new_value(JSON_OBJECT);
-    (*out)->as.object = obj;
-    return s;
-
-obj_error:
-    // cleanup partial object
-    for (JsonObjectEntry *e = obj->head; e;) {
-        JsonObjectEntry *n = e->next;
-        free(e->key);
-        // free(e->value); // val freed by caller in error code path? to be safe free recursively:
-        // but e->value may be non-NULL; free properly
-        // we'll call free_value below if allocated
-        // we must free e->value recursively:
-        // Implemented later in free routine; but here we free now:
-        // (safe to call json_free-like local function only after forward-declare)
-        e = n;
-    }
-    // we didn't implement full cleanup here to keep code simpler; in practice you'd release allocated values.
-    return NULL;
+    return objv;
 }
 
-static const char* parse_literal(const char *s, const char *lit, JsonType type, JsonValue **out) {
-    size_t n = strlen(lit);
-    if (strncmp(s, lit, n) == 0) {
-        JsonValue *v = new_value(type);
-        if (type == JSON_BOOL) v->as.boolean = (lit[0] == 't');
-        *out = v;
-        return s + n;
+static JsonValue* parse_value_ts(TokenStream *ts) {
+    Token p = ts_peek(ts);
+    if (p.type == T_STRING) {
+        Token t = ts_next(ts);
+        JsonValue *v = new_string_val(t.lexeme); // take ownership
+        t.lexeme = NULL;
+        token_free(t);
+        return v;
     }
+    if (p.type == T_NUMBER) {
+        Token t = ts_next(ts);
+        double num = atof(t.lexeme);
+        token_free(t);
+        return new_number_val(num);
+    }
+    if (p.type == T_TRUE) { ts_next(ts); return new_bool_val(1); }
+    if (p.type == T_FALSE) { ts_next(ts); return new_bool_val(0); }
+    if (p.type == T_NULL) { ts_next(ts); return new_null_val(); }
+    if (p.type == T_LBRACE) return parse_object_ts(ts);
+    if (p.type == T_LBRACKET) return parse_array_ts(ts);
+    if (p.type == T_ERROR) { Token t = ts_next(ts); token_free(t); return NULL; }
     return NULL;
-}
-
-static const char* parse_value(const char *s, JsonValue **out) {
-    s = skip_ws(s);
-    if (!*s) return NULL;
-
-    if (*s == '"') {
-        char *str = NULL;
-        const char *ns = parse_string(s, &str);
-        if (!ns) return NULL;
-        JsonValue *v = new_value(JSON_STRING);
-        v->as.string = str;
-        *out = v;
-        return ns;
-    }
-
-    if (*s == '{') return parse_object(s, out);
-    if (*s == '[') return parse_array(s, out);
-
-    const char *ns;
-    if ((ns = parse_literal(s, "null", JSON_NULL, out)) != NULL) return ns;
-    if ((ns = parse_literal(s, "true", JSON_BOOL, out)) != NULL) return ns;
-    if ((ns = parse_literal(s, "false", JSON_BOOL, out)) != NULL) return ns;
-
-    double num;
-    ns = parse_number(s, &num);
-    if (!ns) return NULL;
-    JsonValue *v = new_value(JSON_NUMBER);
-    v->as.number = num;
-    *out = v;
-    return ns;
 }
 
 JsonValue* json_parse(const char *input) {
-    if (!input) return NULL;
-    JsonValue *root = NULL;
-    const char *end = parse_value(input, &root);
-    if (!end) {
-        // parse error
-        if (root) json_free(root);
-        return NULL;
-    }
-    // allow trailing whitespace
-    end = skip_ws(end);
-    if (*end != '\0') {
-        // extra trailing non-space characters => treat as parse error
-        if (root) json_free(root);
-        return NULL;
-    }
+    TokenStream ts;
+    ts_init(&ts, input);
+    JsonValue *root = parse_value_ts(&ts);
+    Token rem = ts_peek(&ts);
+    if (rem.type != T_EOF) { ts_discard_peek(&ts); if (root) { json_free(root); } return NULL; }
+    ts_discard_peek(&ts);
     return root;
 }
 
-// ----------------- Stringify (recursive) -----------------
-static void append_str(char **out, const char *s) {
-    size_t cur = *out ? strlen(*out) : 0;
-    size_t add = strlen(s);
-    *out = realloc(*out, cur + add + 1);
-    memcpy(*out + cur, s, add + 1);
+/* ---------- Stringify (compact) ---------- */
+static void append(char **buf, size_t *cap, size_t *len, const char *s) {
+    size_t need = strlen(s);
+    if (*len + need + 1 > *cap) {
+        *cap = (*cap + need + 128) * 2;
+        *buf = realloc(*buf, *cap);
+    }
+    memcpy(*buf + *len, s, need);
+    *len += need;
+    (*buf)[*len] = '\0';
 }
-
-static void append_quoted(char **out, const char *s) {
-    append_str(out, "\"");
-    // naive escape: escape " and \ and control chars minimally
+static void append_quoted(char **buf, size_t *cap, size_t *len, const char *s) {
+    append(buf, cap, len, "\"");
+    // naive escape
     for (const unsigned char *p = (const unsigned char*)s; *p; ++p) {
-        if (*p == '"' ) { append_str(out, "\\\""); }
-        else if (*p == '\\') { append_str(out, "\\\\"); }
-        else if (*p == '\n') { append_str(out, "\\n"); }
-        else if (*p == '\r') { append_str(out, "\\r"); }
-        else if (*p == '\t') { append_str(out, "\\t"); }
+        if (*p == '"') append(buf, cap, len, "\\\"");
+        else if (*p == '\\') append(buf, cap, len, "\\\\");
+        else if (*p == '\n') append(buf, cap, len, "\\n");
+        else if (*p == '\r') append(buf, cap, len, "\\r");
+        else if (*p == '\t') append(buf, cap, len, "\\t");
         else {
-            char buf[2] = {(char)*p, '\0'};
-            append_str(out, buf);
+            char tmp[2] = {(char)*p, 0};
+            append(buf, cap, len, tmp);
         }
     }
-    append_str(out, "\"");
+    append(buf, cap, len, "\"");
 }
 
-static void stringify_value(const JsonValue *v, char **out) {
-    char buf[64];
-    if (!v) { append_str(out, "null"); return; }
+static void stringify_internal(const JsonValue *v, char **buf, size_t *cap, size_t *len) {
+    char tmp[64];
+    if (!v) { append(buf, cap, len, "null"); return; }
     switch (v->type) {
-        case JSON_NULL: append_str(out, "null"); break;
-        case JSON_BOOL: append_str(out, v->as.boolean ? "true" : "false"); break;
-        case JSON_NUMBER:
-            snprintf(buf, sizeof(buf), "%g", v->as.number);
-            append_str(out, buf);
-            break;
-        case JSON_STRING:
-            append_quoted(out, v->as.string ? v->as.string : "");
-            break;
+        case JSON_NULL: append(buf, cap, len, "null"); break;
+        case JSON_BOOL: append(buf, cap, len, v->as.boolean ? "true" : "false"); break;
+        case JSON_NUMBER: snprintf(tmp, sizeof(tmp), "%g", v->as.number); append(buf, cap, len, tmp); break;
+        case JSON_STRING: append_quoted(buf, cap, len, v->as.string ? v->as.string : ""); break;
         case JSON_ARRAY:
-            append_str(out, "[");
+            append(buf, cap, len, "[");
             for (size_t i = 0; i < v->as.array->length; ++i) {
-                if (i) append_str(out, ",");
-                stringify_value(v->as.array->items[i], out);
+                if (i) append(buf, cap, len, ",");
+                stringify_internal(v->as.array->items[i], buf, cap, len);
             }
-            append_str(out, "]");
+            append(buf, cap, len, "]");
             break;
         case JSON_OBJECT: {
-            append_str(out, "{");
+            append(buf, cap, len, "{");
             JsonObjectEntry *e = v->as.object->head;
             int first = 1;
             while (e) {
-                if (!first) append_str(out, ",");
-                append_quoted(out, e->key);
-                append_str(out, ":");
-                stringify_value(e->value, out);
+                if (!first) append(buf, cap, len, ",");
+                append_quoted(buf, cap, len, e->key);
+                append(buf, cap, len, ":");
+                stringify_internal(e->value, buf, cap, len);
                 first = 0;
                 e = e->next;
             }
-            append_str(out, "}");
+            append(buf, cap, len, "}");
             break;
         }
     }
 }
 
 char* json_stringify(const JsonValue *v) {
-    char *out = calloc(1,1);
-    stringify_value(v, &out);
-    return out;
+    size_t cap = 256, len = 0;
+    char *buf = malloc(cap);
+    buf[0] = '\0';
+    stringify_internal(v, &buf, &cap, &len);
+    return buf;
 }
 
-// ----------------- Pretty print (recursive) -----------------
-static void pretty_indent(char **out, int indent, int level) {
-    for (int i = 0; i < indent * level; ++i) append_str(out, " ");
+/* ---------- Pretty-print (recursive) ---------- */
+static void indent_chars(char **buf, size_t *cap, size_t *len, int level) {
+    for (int i = 0; i < level; ++i) append(buf, cap, len, "    ");
 }
 
-static void pretty_value(const JsonValue *v, char **out, int indent, int level) {
-    char buf[64];
-    if (!v) { append_str(out, "null"); return; }
+static void pretty_internal(const JsonValue *v, char **buf, size_t *cap, size_t *len, int level) {
+    char tmp[64];
+    if (!v) { append(buf, cap, len, "null"); return; }
     switch (v->type) {
-        case JSON_NULL: append_str(out, "null"); break;
-        case JSON_BOOL: append_str(out, v->as.boolean ? "true" : "false"); break;
-        case JSON_NUMBER:
-            snprintf(buf, sizeof(buf), "%g", v->as.number);
-            append_str(out, buf); break;
-        case JSON_STRING:
-            append_quoted(out, v->as.string ? v->as.string : "");
-            break;
+        case JSON_NULL: append(buf, cap, len, "null"); break;
+        case JSON_BOOL: append(buf, cap, len, v->as.boolean ? "true" : "false"); break;
+        case JSON_NUMBER: snprintf(tmp, sizeof(tmp), "%g", v->as.number); append(buf, cap, len, tmp); break;
+        case JSON_STRING: append_quoted(buf, cap, len, v->as.string ? v->as.string : ""); break;
         case JSON_ARRAY:
-            append_str(out, "[\n");
+            append(buf, cap, len, "[\n");
             for (size_t i = 0; i < v->as.array->length; ++i) {
-                pretty_indent(out, indent, level + 1);
-                pretty_value(v->as.array->items[i], out, indent, level + 1);
-                if (i + 1 < v->as.array->length) append_str(out, ",");
-                append_str(out, "\n");
+                indent_chars(buf, cap, len, level + 1);
+                pretty_internal(v->as.array->items[i], buf, cap, len, level + 1);
+                if (i + 1 < v->as.array->length) append(buf, cap, len, ",");
+                append(buf, cap, len, "\n");
             }
-            pretty_indent(out, indent, level);
-            append_str(out, "]");
+            indent_chars(buf, cap, len, level);
+            append(buf, cap, len, "]");
             break;
         case JSON_OBJECT: {
-            append_str(out, "{\n");
+            append(buf, cap, len, "{\n");
             JsonObjectEntry *e = v->as.object->head;
             int first = 1;
             while (e) {
-                if (!first) append_str(out, ",\n");
-                pretty_indent(out, indent, level + 1);
-                append_quoted(out, e->key);
-                append_str(out, ": ");
-                pretty_value(e->value, out, indent, level + 1);
+                if (!first) append(buf, cap, len, ",\n");
+                indent_chars(buf, cap, len, level + 1);
+                append_quoted(buf, cap, len, e->key);
+                append(buf, cap, len, ": ");
+                pretty_internal(e->value, buf, cap, len, level + 1);
                 first = 0;
                 e = e->next;
             }
-            append_str(out, "\n");
-            pretty_indent(out, indent, level);
-            append_str(out, "}");
+            append(buf, cap, len, "\n");
+            indent_chars(buf, cap, len, level);
+            append(buf, cap, len, "}");
             break;
         }
     }
 }
 
 char* json_pretty_print(const JsonValue *v) {
-    char *out = calloc(1,1);
-    pretty_value(v, &out, 4, 0);
-    return out;
+    size_t cap = 256, len = 0;
+    char *buf = malloc(cap);
+    buf[0] = '\0';
+    pretty_internal(v, &buf, &cap, &len, 0);
+    return buf;
 }
 
-// ----------------- Free (recursive) -----------------
-static void free_value(JsonValue *v) {
+/* ---------- Free (recursive) ---------- */
+void json_free(JsonValue *v) {
     if (!v) return;
     switch (v->type) {
         case JSON_STRING: free(v->as.string); break;
         case JSON_ARRAY:
-            for (size_t i = 0; i < v->as.array->length; ++i) free_value(v->as.array->items[i]);
+            for (size_t i = 0; i < v->as.array->length; ++i) json_free(v->as.array->items[i]);
             free(v->as.array->items);
             free(v->as.array);
             break;
@@ -374,7 +325,7 @@ static void free_value(JsonValue *v) {
             while (e) {
                 JsonObjectEntry *n = e->next;
                 free(e->key);
-                free_value(e->value);
+                json_free(e->value);
                 free(e);
                 e = n;
             }
@@ -386,13 +337,44 @@ static void free_value(JsonValue *v) {
     free(v);
 }
 
-void json_free(JsonValue *value) { free_value(value); }
+/* ---------- Dict-like helpers ---------- */
+static JsonValue* make_string_copy(const char *s) {
+    return new_string_val(s ? strdup(s) : strdup(""));
+}
 
-// ----------------- Dict-like APIs (use recursion for deep get) -----------------
-static JsonValue* make_string_value(const char *s) {
-    JsonValue *v = new_value(JSON_STRING);
-    v->as.string = strdup(s ? s : "");
-    return v;
+JsonValue* json_object_keys(const JsonObject *obj) {
+    if (!obj) return NULL;
+    JsonValue *arrv = new_array_val();
+    for (JsonObjectEntry *e = obj->head; e; e = e->next) {
+        arrv->as.array->items = realloc(arrv->as.array->items, (arrv->as.array->length + 1) * sizeof(JsonValue*));
+        arrv->as.array->items[arrv->as.array->length++] = make_string_copy(e->key);
+    }
+    return arrv;
+}
+
+JsonValue* json_object_values(const JsonObject *obj) {
+    if (!obj) return NULL;
+    JsonValue *arrv = new_array_val();
+    for (JsonObjectEntry *e = obj->head; e; e = e->next) {
+        arrv->as.array->items = realloc(arrv->as.array->items, (arrv->as.array->length + 1) * sizeof(JsonValue*));
+        arrv->as.array->items[arrv->as.array->length++] = e->value; // shallow reference
+    }
+    return arrv;
+}
+
+JsonValue* json_object_items(const JsonObject *obj) {
+    if (!obj) return NULL;
+    JsonValue *arrv = new_array_val();
+    for (JsonObjectEntry *e = obj->head; e; e = e->next) {
+        JsonValue *pair = new_array_val();
+        pair->as.array->items = malloc(2 * sizeof(JsonValue*));
+        pair->as.array->items[0] = make_string_copy(e->key);
+        pair->as.array->items[1] = e->value; // shallow
+        pair->as.array->length = 2;
+        arrv->as.array->items = realloc(arrv->as.array->items, (arrv->as.array->length + 1) * sizeof(JsonValue*));
+        arrv->as.array->items[arrv->as.array->length++] = pair;
+    }
+    return arrv;
 }
 
 JsonValue* json_object_get(const JsonObject *obj, const char *key, JsonValue *default_value) {
@@ -408,69 +390,18 @@ JsonValue* json_object_get_deep(const JsonObject *obj, const char *key) {
     for (JsonObjectEntry *e = obj->head; e; e = e->next) {
         if (strcmp(e->key, key) == 0) return e->value;
         if (e->value && e->value->type == JSON_OBJECT) {
-            JsonValue *found = json_object_get_deep(e->value->as.object, key);
-            if (found) return found;
+            JsonValue *f = json_object_get_deep(e->value->as.object, key);
+            if (f) return f;
         } else if (e->value && e->value->type == JSON_ARRAY) {
-            // search arrays recursively
             for (size_t i = 0; i < e->value->as.array->length; ++i) {
                 JsonValue *child = e->value->as.array->items[i];
                 if (!child) continue;
                 if (child->type == JSON_OBJECT) {
-                    JsonValue *found = json_object_get_deep(child->as.object, key);
-                    if (found) return found;
+                    JsonValue *f = json_object_get_deep(child->as.object, key);
+                    if (f) return f;
                 }
             }
         }
     }
     return NULL;
-}
-
-JsonValue* json_object_keys(const JsonObject *obj) {
-    if (!obj) return NULL;
-    JsonArray *arr = malloc(sizeof(JsonArray));
-    arr->length = 0;
-    arr->items = NULL;
-    for (JsonObjectEntry *e = obj->head; e; e = e->next) {
-        arr->items = realloc(arr->items, (arr->length + 1) * sizeof(JsonValue*));
-        arr->items[arr->length++] = make_string_value(e->key);
-    }
-    JsonValue *v = new_value(JSON_ARRAY);
-    v->as.array = arr;
-    return v;
-}
-
-JsonValue* json_object_values(const JsonObject *obj) {
-    if (!obj) return NULL;
-    JsonArray *arr = malloc(sizeof(JsonArray));
-    arr->length = 0;
-    arr->items = NULL;
-    for (JsonObjectEntry *e = obj->head; e; e = e->next) {
-        arr->items = realloc(arr->items, (arr->length + 1) * sizeof(JsonValue*));
-        // shallow reference: we don't duplicate values; freeing the parent will free them
-        arr->items[arr->length++] = e->value;
-    }
-    JsonValue *v = new_value(JSON_ARRAY);
-    v->as.array = arr;
-    return v;
-}
-
-JsonValue* json_object_items(const JsonObject *obj) {
-    if (!obj) return NULL;
-    JsonArray *arr = malloc(sizeof(JsonArray));
-    arr->length = 0;
-    arr->items = NULL;
-    for (JsonObjectEntry *e = obj->head; e; e = e->next) {
-        JsonArray *pair = malloc(sizeof(JsonArray));
-        pair->length = 2;
-        pair->items = malloc(2 * sizeof(JsonValue*));
-        pair->items[0] = make_string_value(e->key);
-        pair->items[1] = e->value; // shallow reference
-        JsonValue *pairv = new_value(JSON_ARRAY);
-        pairv->as.array = pair;
-        arr->items = realloc(arr->items, (arr->length + 1) * sizeof(JsonValue*));
-        arr->items[arr->length++] = pairv;
-    }
-    JsonValue *v = new_value(JSON_ARRAY);
-    v->as.array = arr;
-    return v;
 }
